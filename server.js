@@ -38,9 +38,11 @@ const MONGO_URI = process.env.MONGO_URI || DEFAULT_URI;
 // Parse incoming JSON request bodies
 app.use(express.json());
 
-// Guarantee JSON Content-Type header on every response
+// Guarantee JSON Content-Type header on all API/root responses (except the HTML UI route)
 app.use((req, res, next) => {
-  res.setHeader('Content-Type', 'application/json');
+  if (req.path !== '/ui' && req.path !== '/app') {
+    res.setHeader('Content-Type', 'application/json');
+  }
   next();
 });
 
@@ -127,6 +129,7 @@ app.get(['/', '/api'], (req, res) => {
   return res.status(200).json({
     service: 'Task 5: Event Booking (Seat Limits) REST API',
     status: 'running',
+    frontendUrl: 'http://localhost:' + PORT + '/ui',
     endpoints: {
       listEvents: 'GET /api/events',
       createEvent: 'POST /api/events',
@@ -135,6 +138,542 @@ app.get(['/', '/api'], (req, res) => {
       cancelBooking: 'DELETE /api/events/:id/book',
     },
   });
+});
+
+/**
+ * GET /ui (and /app)
+ * Serves a self-contained React frontend for managing events, booking seats,
+ * testing duplicate/full-event rejections, and inspecting JSON responses.
+ */
+const FRONTEND_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Event Booking — Seat Limits (MERN Lab Task 5)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen antialiased">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback } = React;
+
+    function App() {
+      const [events, setEvents] = useState([]);
+      const [loading, setLoading] = useState(true);
+      const [submitting, setSubmitting] = useState(false);
+
+      // Create Event form state
+      const [name, setName] = useState('');
+      const [date, setDate] = useState('');
+      const [capacity, setCapacity] = useState('3');
+
+      // Per-event attendee input state: { [eventId]: string }
+      const [attendeeInputs, setAttendeeInputs] = useState({});
+
+      // Status notification banner & live JSON response log
+      const [banner, setBanner] = useState(null);
+      const [apiLogs, setApiLogs] = useState([]);
+
+      const recordLog = (method, url, status, data) => {
+        const entry = {
+          id: Date.now() + Math.random(),
+          time: new Date().toLocaleTimeString(),
+          method,
+          url,
+          status,
+          data,
+        };
+        setApiLogs((prev) => [entry, ...prev].slice(0, 8));
+      };
+
+      const fetchEvents = useCallback(async (silent = false) => {
+        try {
+          if (!silent) setLoading(true);
+          const res = await fetch('/api/events');
+          const data = await res.json();
+          if (!silent) recordLog('GET', '/api/events', res.status, data);
+          if (res.ok) {
+            setEvents(data.events || []);
+          }
+        } catch (err) {
+          setBanner({ type: 'error', text: 'Failed to reach API: ' + err.message });
+        } finally {
+          setLoading(false);
+        }
+      }, []);
+
+      useEffect(() => {
+        fetchEvents(false);
+      }, [fetchEvents]);
+
+      const handleCreateEvent = async (e) => {
+        e.preventDefault();
+        setSubmitting(true);
+        setBanner(null);
+
+        try {
+          const res = await fetch('/api/events', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name,
+              date,
+              capacity: Number(capacity),
+            }),
+          });
+          const data = await res.json();
+          recordLog('POST', '/api/events', res.status, data);
+
+          if (!res.ok) {
+            setBanner({ type: 'error', text: data.error || 'Could not create event' });
+          } else {
+            setBanner({ type: 'success', text: data.message || 'Event created!' });
+            setName('');
+            setDate('');
+            setCapacity('3');
+            await fetchEvents(true);
+          }
+        } catch (err) {
+          setBanner({ type: 'error', text: err.message });
+        } finally {
+          setSubmitting(false);
+        }
+      };
+
+      const fillSampleEvent = () => {
+        const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+          .toISOString()
+          .slice(0, 10);
+        setName('MERN Stack Workshop');
+        setDate(nextWeek);
+        setCapacity('2');
+      };
+
+      const handleBookSeat = async (eventId, overrideAttendee) => {
+        const attendee = (overrideAttendee !== undefined ? overrideAttendee : attendeeInputs[eventId] || '').trim();
+        if (!attendee) {
+          setBanner({ type: 'error', text: 'Enter an attendee name or email before booking.' });
+          return;
+        }
+
+        setBanner(null);
+        const url = '/api/events/' + eventId + '/book';
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ attendee }),
+          });
+          const data = await res.json();
+          recordLog('POST', url, res.status, data);
+
+          if (!res.ok) {
+            setBanner({
+              type: 'error',
+              text: 'HTTP ' + res.status + ' — ' + (data.error || 'Booking rejected'),
+            });
+          } else {
+            setBanner({
+              type: 'success',
+              text: 'Booked seat for "' + attendee + '" (' + data.event.remainingSeats + ' remaining)',
+            });
+            setAttendeeInputs((prev) => ({ ...prev, [eventId]: '' }));
+          }
+          await fetchEvents(true);
+        } catch (err) {
+          setBanner({ type: 'error', text: err.message });
+        }
+      };
+
+      const handleCancelBooking = async (eventId, attendee) => {
+        setBanner(null);
+        const url = '/api/events/' + eventId + '/book';
+        try {
+          const res = await fetch(url, {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ attendee }),
+          });
+          const data = await res.json();
+          recordLog('DELETE', url, res.status, data);
+
+          if (!res.ok) {
+            setBanner({
+              type: 'error',
+              text: 'HTTP ' + res.status + ' — ' + (data.error || 'Cancellation failed'),
+            });
+          } else {
+            setBanner({
+              type: 'success',
+              text: 'Cancelled "' + attendee + '" — 1 seat freed (' + data.event.remainingSeats + ' remaining)',
+            });
+          }
+          await fetchEvents(true);
+        } catch (err) {
+          setBanner({ type: 'error', text: err.message });
+        }
+      };
+
+      return (
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+          {/* Header */}
+          <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-6 border-b border-slate-200">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-800">
+                  MERN Lab • Task 5
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                  JSON API Connected
+                </span>
+              </div>
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 mt-2">
+                Event Booking &amp; Seat Limits
+              </h1>
+              <p className="text-sm text-slate-600 mt-1">
+                Create events, enforce seat capacities, reject duplicate bookings, and cancel reservations to free seats.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <a
+                href="/"
+                target="_blank"
+                rel="noreferrer"
+                className="px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition"
+              >
+                Raw JSON Root ↗
+              </a>
+              <button
+                type="button"
+                onClick={() => fetchEvents(false)}
+                className="px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition"
+              >
+                Refresh
+              </button>
+            </div>
+          </header>
+
+          {/* Status Banner */}
+          {banner && (
+            <div
+              className={
+                'mt-6 p-4 rounded-xl border flex items-start justify-between gap-3 ' +
+                (banner.type === 'error'
+                  ? 'bg-rose-50 border-rose-200 text-rose-900'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-900')
+              }
+            >
+              <div className="text-sm font-medium">{banner.text}</div>
+              <button
+                type="button"
+                onClick={() => setBanner(null)}
+                className="text-xs font-semibold opacity-70 hover:opacity-100 px-2 py-0.5"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Main Grid */}
+          <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8">
+            {/* Left Column: Create Event + Live JSON Inspector */}
+            <div className="lg:col-span-4 space-y-6">
+              <section className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-lg font-semibold text-slate-900">Create New Event</h2>
+                  <button
+                    type="button"
+                    onClick={fillSampleEvent}
+                    className="text-xs font-medium text-indigo-600 hover:text-indigo-800 underline"
+                  >
+                    Fill Sample
+                  </button>
+                </div>
+
+                <form onSubmit={handleCreateEvent} className="space-y-4">
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Event Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. Cloud & AI Summit"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Event Date
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={date}
+                      onChange={(e) => setDate(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Seat Capacity
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      required
+                      value={capacity}
+                      onChange={(e) => setCapacity(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg shadow-sm transition"
+                  >
+                    {submitting ? 'Creating...' : 'Create Event (POST /api/events)'}
+                  </button>
+                </form>
+              </section>
+
+              {/* Live JSON Response Inspector */}
+              <section className="bg-slate-900 text-slate-100 rounded-2xl shadow-sm p-5">
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-sm font-semibold tracking-wide uppercase text-slate-300">
+                    Live JSON API Log
+                  </h3>
+                  {apiLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setApiLogs([])}
+                      className="text-xs text-slate-400 hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                {apiLogs.length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    Interact with any event to inspect the strict JSON responses here.
+                  </p>
+                ) : (
+                  <div className="space-y-3 max-h-96 overflow-y-auto pr-1">
+                    {apiLogs.map((log) => (
+                      <div
+                        key={log.id}
+                        className="bg-slate-800/80 border border-slate-700 rounded-lg p-3 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <span className="font-mono font-semibold text-indigo-300 truncate">
+                            {log.method} {log.url}
+                          </span>
+                          <span
+                            className={
+                              'px-2 py-0.5 rounded font-mono font-bold ' +
+                              (log.status >= 400
+                                ? 'bg-rose-500/20 text-rose-300'
+                                : 'bg-emerald-500/20 text-emerald-300')
+                            }
+                          >
+                            {log.status}
+                          </span>
+                        </div>
+                        <pre className="font-mono text-[11px] text-slate-300 overflow-x-auto whitespace-pre-wrap">
+                          {JSON.stringify(log.data, null, 2)}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+
+            {/* Right Column: Events List & Seat Booking */}
+            <div className="lg:col-span-8">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-lg font-semibold text-slate-900">
+                  Scheduled Events ({events.length})
+                </h2>
+              </div>
+
+              {loading ? (
+                <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-sm text-slate-500">
+                  Loading events from MongoDB...
+                </div>
+              ) : events.length === 0 ? (
+                <div className="bg-white rounded-2xl border border-dashed border-slate-300 p-10 text-center">
+                  <p className="text-base font-medium text-slate-800">No events yet</p>
+                  <p className="text-sm text-slate-500 mt-1">
+                    Create your first event on the left (or click &ldquo;Fill Sample&rdquo;) to start testing seat limits.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {events.map((ev) => {
+                    const isFull = ev.remainingSeats <= 0;
+                    const pct = Math.min(100, Math.round((ev.bookedCount / ev.capacity) * 100));
+                    const formattedDate = new Date(ev.date).toLocaleDateString(undefined, {
+                      year: 'numeric',
+                      month: 'short',
+                      day: 'numeric',
+                    });
+
+                    return (
+                      <article
+                        key={ev.id}
+                        className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 transition hover:border-slate-300"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-lg font-bold text-slate-900">{ev.name}</h3>
+                              {isFull ? (
+                                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-800">
+                                  FULL (0 seats left)
+                                </span>
+                              ) : (
+                                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">
+                                  {ev.remainingSeats} {ev.remainingSeats === 1 ? 'seat' : 'seats'} available
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-500 mt-1 font-mono">
+                              Date: {formattedDate} • ID: {ev.id}
+                            </p>
+                          </div>
+
+                          <div className="text-left sm:text-right">
+                            <span className="text-sm font-bold text-slate-900">
+                              {ev.bookedCount} / {ev.capacity}
+                            </span>
+                            <span className="block text-xs text-slate-500">seats booked</span>
+                          </div>
+                        </div>
+
+                        {/* Capacity Progress Bar */}
+                        <div className="mt-4 w-full bg-slate-100 rounded-full h-2.5 overflow-hidden">
+                          <div
+                            className={
+                              'h-full rounded-full transition-all duration-300 ' +
+                              (isFull ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-indigo-600')
+                            }
+                            style={{ width: pct + '%' }}
+                          ></div>
+                        </div>
+
+                        {/* Book Seat Controls */}
+                        <div className="mt-5 pt-4 border-t border-slate-100">
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              handleBookSeat(ev.id);
+                            }}
+                            className="flex flex-col sm:flex-row gap-2.5"
+                          >
+                            <input
+                              type="text"
+                              placeholder="Attendee email or name (e.g. alice@example.com)"
+                              value={attendeeInputs[ev.id] || ''}
+                              onChange={(e) =>
+                                setAttendeeInputs((prev) => ({
+                                  ...prev,
+                                  [ev.id]: e.target.value,
+                                }))
+                              }
+                              className="flex-1 px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                            <button
+                              type="submit"
+                              className={
+                                'px-4 py-2.5 text-sm font-semibold rounded-lg text-white transition ' +
+                                (isFull
+                                  ? 'bg-slate-600 hover:bg-slate-700'
+                                  : 'bg-indigo-600 hover:bg-indigo-700')
+                              }
+                            >
+                              {isFull ? 'Test Full Booking (409)' : 'Book Seat'}
+                            </button>
+                          </form>
+
+                          {/* Quick-Test Pills for Duplicate & Capacity Evaluation */}
+                          <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <span>Quick test:</span>
+                            {['alice@example.com', 'bob@example.com', 'charlie@example.com'].map((sample) => (
+                              <button
+                                key={sample}
+                                type="button"
+                                onClick={() => handleBookSeat(ev.id, sample)}
+                                className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 font-mono transition"
+                              >
+                                + {sample}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Booked Attendees List with Cancel Button */}
+                        <div className="mt-5">
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+                            Booked Attendees ({ev.attendees.length})
+                          </h4>
+                          {ev.attendees.length === 0 ? (
+                            <p className="text-xs text-slate-400 italic">No bookings yet.</p>
+                          ) : (
+                            <div className="flex flex-wrap gap-2">
+                              {ev.attendees.map((person) => (
+                                <span
+                                  key={person}
+                                  className="inline-flex items-center gap-2 pl-3 pr-1.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-medium text-slate-800"
+                                >
+                                  <span>{person}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCancelBooking(ev.id, person)}
+                                    title="Cancel booking and free seat"
+                                    className="px-2 py-0.5 rounded bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 hover:border-rose-200 font-semibold transition"
+                                  >
+                                    Cancel
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>`;
+
+app.get(['/ui', '/app'], (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.status(200).send(FRONTEND_HTML);
 });
 
 /**
@@ -571,6 +1110,7 @@ async function startServer() {
     console.log(`Connected to MongoDB: ${activeUri}`);
     app.listen(PORT, () => {
       console.log(`Event Booking REST API running on http://localhost:${PORT}`);
+      console.log(`Interactive React UI available at http://localhost:${PORT}/ui`);
       console.log('Endpoints (JSON only):');
       console.log('  POST   /api/events');
       console.log('  GET    /api/events');
