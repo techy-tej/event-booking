@@ -16,6 +16,7 @@
  *   POST   /api/events           - Create a new event
  *   GET    /api/events           - List all events
  *   GET    /api/events/:id       - Get a single event by ID
+ *   DELETE /api/events/:id       - Cancel/delete an entire event
  *   POST   /api/events/:id/book  - Book a seat (rejects duplicates & full events)
  *   DELETE /api/events/:id/book  - Cancel a booking (frees a seat)
  *
@@ -49,6 +50,8 @@ app.use((req, res, next) => {
 // ============================================================================
 // Mongoose Schema & Model: Event (name, date, capacity, attendees)
 // ============================================================================
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 const eventSchema = new mongoose.Schema(
   {
     name: {
@@ -72,6 +75,16 @@ const eventSchema = new mongoose.Schema(
     attendees: {
       type: [String],
       default: [],
+      validate: {
+        validator: function (list) {
+          if (!Array.isArray(list)) return false;
+          const normalized = list.map((e) => String(e).trim().toLowerCase());
+          const allValidEmails = normalized.every((e) => EMAIL_REGEX.test(e));
+          const allUnique = new Set(normalized).size === normalized.length;
+          return allValidEmails && allUnique;
+        },
+        message: 'Attendees must be unique, valid email addresses',
+      },
     },
   },
   {
@@ -80,11 +93,38 @@ const eventSchema = new mongoose.Schema(
   }
 );
 
+// Prevent duplicate events with the same name (case-insensitive) on the same date
+eventSchema.index(
+  { name: 1, date: 1 },
+  { unique: true, collation: { locale: 'en', strength: 2 } }
+);
+
 const Event = mongoose.model('Event', eventSchema);
 
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/**
+ * Normalizes event names by trimming and collapsing repeated whitespace.
+ */
+function normalizeEventName(name) {
+  return name.trim().replace(/\s+/g, ' ');
+}
+
+/**
+ * Normalizes a valid date input to UTC midnight (YYYY-MM-DDT00:00:00.000Z)
+ * so duplicate events on the same calendar date are reliably detected.
+ */
+function normalizeEventDate(rawDate) {
+  const parsed = new Date(rawDate);
+  if (!rawDate || Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+  return new Date(
+    Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate())
+  );
+}
 
 /**
  * Formats a Mongoose Event document into a clean JSON response object.
@@ -103,18 +143,28 @@ function formatEvent(doc) {
 }
 
 /**
- * Extracts and normalizes the attendee identifier from request body or query.
- * Supports `attendee`, `email`, `name`, or `user` fields for flexibility.
+ * Extracts, normalizes, and validates the attendee email from request body or query.
+ * Supports `email`, `attendee`, `name`, or `user` fields for compatibility.
  */
-function extractAttendee(req) {
+function extractEmail(req) {
   const raw =
-    (req.body && (req.body.attendee || req.body.email || req.body.name || req.body.user)) ||
-    (req.query && (req.query.attendee || req.query.email || req.query.name || req.query.user));
+    (req.body && (req.body.email || req.body.attendee || req.body.name || req.body.user)) ||
+    (req.query && (req.query.email || req.query.attendee || req.query.name || req.query.user));
 
   if (typeof raw !== 'string' || !raw.trim()) {
-    return null;
+    return {
+      error: 'Attendee email is required (e.g., { "email": "alice@example.com" })',
+    };
   }
-  return raw.trim().toLowerCase();
+
+  const normalized = raw.trim().toLowerCase();
+  if (!EMAIL_REGEX.test(normalized)) {
+    return {
+      error: `Invalid email address "${raw.trim()}": please provide a valid email format`,
+    };
+  }
+
+  return { email: normalized };
 }
 
 // ============================================================================
@@ -134,6 +184,7 @@ app.get(['/', '/api'], (req, res) => {
       listEvents: 'GET /api/events',
       createEvent: 'POST /api/events',
       getEvent: 'GET /api/events/:id',
+      cancelEvent: 'DELETE /api/events/:id',
       bookSeat: 'POST /api/events/:id/book',
       cancelBooking: 'DELETE /api/events/:id/book',
     },
@@ -257,7 +308,7 @@ const FRONTEND_HTML = `<!DOCTYPE html>
       const handleBookSeat = async (eventId, overrideAttendee) => {
         const attendee = (overrideAttendee !== undefined ? overrideAttendee : attendeeInputs[eventId] || '').trim();
         if (!attendee) {
-          setBanner({ type: 'error', text: 'Enter an attendee name or email before booking.' });
+          setBanner({ type: 'error', text: 'Enter an attendee email before booking.' });
           return;
         }
 
@@ -267,7 +318,7 @@ const FRONTEND_HTML = `<!DOCTYPE html>
           const res = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ attendee }),
+            body: JSON.stringify({ email: attendee }),
           });
           const data = await res.json();
           recordLog('POST', url, res.status, data);
@@ -297,7 +348,7 @@ const FRONTEND_HTML = `<!DOCTYPE html>
           const res = await fetch(url, {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ attendee }),
+            body: JSON.stringify({ email: attendee }),
           });
           const data = await res.json();
           recordLog('DELETE', url, res.status, data);
@@ -314,6 +365,60 @@ const FRONTEND_HTML = `<!DOCTYPE html>
             });
           }
           await fetchEvents(true);
+        } catch (err) {
+          setBanner({ type: 'error', text: err.message });
+        }
+      };
+
+      const handleDeleteEvent = async (eventId, eventName) => {
+        setBanner(null);
+        const url = '/api/events/' + eventId;
+        try {
+          const res = await fetch(url, { method: 'DELETE' });
+          const data = await res.json();
+          recordLog('DELETE', url, res.status, data);
+
+          if (!res.ok) {
+            setBanner({
+              type: 'error',
+              text: 'HTTP ' + res.status + ' — ' + (data.error || 'Could not cancel event'),
+            });
+          } else {
+            setBanner({
+              type: 'success',
+              text: 'Cancelled event "' + eventName + '"',
+            });
+          }
+          await fetchEvents(true);
+        } catch (err) {
+          setBanner({ type: 'error', text: err.message });
+        }
+      };
+
+      const handleTestDuplicateEvent = async (ev) => {
+        setBanner(null);
+        try {
+          const res = await fetch('/api/events', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: ev.name.toUpperCase(),
+              date: ev.date.slice(0, 10),
+              capacity: ev.capacity,
+            }),
+          });
+          const data = await res.json();
+          recordLog('POST', '/api/events', res.status, data);
+
+          if (!res.ok) {
+            setBanner({
+              type: 'error',
+              text: 'HTTP ' + res.status + ' — ' + (data.error || 'Duplicate event rejected'),
+            });
+          } else {
+            setBanner({ type: 'success', text: data.message || 'Event created' });
+            await fetchEvents(true);
+          }
         } catch (err) {
           setBanner({ type: 'error', text: err.message });
         }
@@ -557,11 +662,31 @@ const FRONTEND_HTML = `<!DOCTYPE html>
                             </p>
                           </div>
 
-                          <div className="text-left sm:text-right">
-                            <span className="text-sm font-bold text-slate-900">
-                              {ev.bookedCount} / {ev.capacity}
-                            </span>
-                            <span className="block text-xs text-slate-500">seats booked</span>
+                          <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2">
+                            <div className="text-left sm:text-right">
+                              <span className="text-sm font-bold text-slate-900">
+                                {ev.bookedCount} / {ev.capacity}
+                              </span>
+                              <span className="block text-xs text-slate-500">seats booked</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleTestDuplicateEvent(ev)}
+                                title="Attempt to create a duplicate event with the same name and date"
+                                className="px-2.5 py-1 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition"
+                              >
+                                Test Duplicate (409)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteEvent(ev.id, ev.name)}
+                                title="Cancel and delete this entire event"
+                                className="px-2.5 py-1 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition"
+                              >
+                                Cancel Event
+                              </button>
+                            </div>
                           </div>
                         </div>
 
@@ -586,8 +711,8 @@ const FRONTEND_HTML = `<!DOCTYPE html>
                             className="flex flex-col sm:flex-row gap-2.5"
                           >
                             <input
-                              type="text"
-                              placeholder="Attendee email or name (e.g. alice@example.com)"
+                              type="email"
+                              placeholder="Attendee email (e.g. alice@example.com)"
                               value={attendeeInputs[ev.id] || ''}
                               onChange={(e) =>
                                 setAttendeeInputs((prev) => ({
@@ -679,6 +804,7 @@ app.get(['/ui', '/app'], (req, res) => {
 /**
  * POST /api/events
  * Creates a new event with name, date, and seat capacity.
+ * Rejects duplicate events (same name case-insensitively + same date) with 409 Conflict.
  */
 app.post('/api/events', async (req, res, next) => {
   try {
@@ -688,8 +814,9 @@ app.post('/api/events', async (req, res, next) => {
       return res.status(400).json({ error: 'Event name is required' });
     }
 
-    const parsedDate = new Date(date);
-    if (!date || Number.isNaN(parsedDate.getTime())) {
+    const normalizedName = normalizeEventName(name);
+    const normalizedDate = normalizeEventDate(date);
+    if (!normalizedDate) {
       return res.status(400).json({ error: 'Valid event date is required' });
     }
 
@@ -698,9 +825,22 @@ app.post('/api/events', async (req, res, next) => {
       return res.status(400).json({ error: 'Capacity must be a positive integer (>= 1)' });
     }
 
+    // Check for duplicate event (case-insensitive name + same date)
+    const duplicateEvent = await Event.findOne({
+      name: normalizedName,
+      date: normalizedDate,
+    }).collation({ locale: 'en', strength: 2 });
+
+    if (duplicateEvent) {
+      return res.status(409).json({
+        error: `Duplicate event rejected: "${duplicateEvent.name}" is already scheduled on ${normalizedDate.toISOString().slice(0, 10)}`,
+        existingEvent: formatEvent(duplicateEvent),
+      });
+    }
+
     const event = await Event.create({
-      name: name.trim(),
-      date: parsedDate,
+      name: normalizedName,
+      date: normalizedDate,
       capacity: parsedCapacity,
       attendees: [],
     });
@@ -753,11 +893,37 @@ app.get('/api/events/:id', async (req, res, next) => {
 });
 
 /**
+ * DELETE /api/events/:id
+ * Cancels (deletes) an entire event by MongoDB ObjectId.
+ */
+app.delete('/api/events/:id', async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ error: 'Invalid event ID format' });
+    }
+
+    const deletedEvent = await Event.findByIdAndDelete(id);
+    if (!deletedEvent) {
+      return res.status(404).json({ error: 'Event not found' });
+    }
+
+    return res.status(200).json({
+      message: 'Event cancelled successfully',
+      event: formatEvent(deletedEvent),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
  * POST /api/events/:id/book
- * Books a seat for an attendee.
+ * Books a seat for an attendee email.
  * Enforces:
- *   1. Duplicate bookings for the same attendee are rejected (409 Conflict).
- *   2. Bookings when attendees.length >= capacity are rejected (409 Conflict).
+ *   1. Valid email format (400 Bad Request if invalid).
+ *   2. Duplicate emails for the same event are rejected (409 Conflict).
+ *   3. Bookings when attendees.length >= capacity are rejected (409 Conflict).
  */
 app.post('/api/events/:id/book', async (req, res, next) => {
   try {
@@ -766,22 +932,20 @@ app.post('/api/events/:id/book', async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid event ID format' });
     }
 
-    const attendee = extractAttendee(req);
-    if (!attendee) {
-      return res.status(400).json({
-        error: 'Attendee identifier is required (e.g., { "attendee": "alice@example.com" })',
-      });
+    const { email, error } = extractEmail(req);
+    if (error) {
+      return res.status(400).json({ error });
     }
 
-    // Atomic conditional update prevents race conditions on seat limits
+    // Atomic conditional update prevents race conditions on seat limits & duplicate emails
     const updatedEvent = await Event.findOneAndUpdate(
       {
         _id: id,
-        attendees: { $ne: attendee },
+        attendees: { $ne: email },
         $expr: { $lt: [{ $size: '$attendees' }, '$capacity'] },
       },
       {
-        $push: { attendees: attendee },
+        $addToSet: { attendees: email },
       },
       { new: true }
     );
@@ -791,9 +955,9 @@ app.post('/api/events/:id/book', async (req, res, next) => {
       if (!existing) {
         return res.status(404).json({ error: 'Event not found' });
       }
-      if (existing.attendees.includes(attendee)) {
+      if (existing.attendees.includes(email)) {
         return res.status(409).json({
-          error: 'Duplicate booking rejected: attendee is already registered for this event',
+          error: `Duplicate email rejected: "${email}" is already registered for this event`,
           event: formatEvent(existing),
         });
       }
@@ -814,7 +978,7 @@ app.post('/api/events/:id/book', async (req, res, next) => {
 
 /**
  * DELETE /api/events/:id/book
- * Cancels an attendee's booking and frees up a seat.
+ * Cancels an attendee's booking by email and frees up a seat.
  */
 app.delete('/api/events/:id/book', async (req, res, next) => {
   try {
@@ -823,20 +987,18 @@ app.delete('/api/events/:id/book', async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid event ID format' });
     }
 
-    const attendee = extractAttendee(req);
-    if (!attendee) {
-      return res.status(400).json({
-        error: 'Attendee identifier is required (e.g., { "attendee": "alice@example.com" })',
-      });
+    const { email, error } = extractEmail(req);
+    if (error) {
+      return res.status(400).json({ error });
     }
 
     const updatedEvent = await Event.findOneAndUpdate(
       {
         _id: id,
-        attendees: attendee,
+        attendees: email,
       },
       {
-        $pull: { attendees: attendee },
+        $pull: { attendees: email },
       },
       { new: true }
     );
@@ -847,7 +1009,7 @@ app.delete('/api/events/:id/book', async (req, res, next) => {
         return res.status(404).json({ error: 'Event not found' });
       }
       return res.status(404).json({
-        error: 'Booking not found: attendee has not booked this event',
+        error: `Booking not found: "${email}" has not booked this event`,
         event: formatEvent(existing),
       });
     }
@@ -873,6 +1035,11 @@ app.use((req, res) => {
 app.use((err, req, res, _next) => {
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
     return res.status(400).json({ error: 'Malformed JSON in request body' });
+  }
+  if (err && err.code === 11000) {
+    return res.status(409).json({
+      error: 'Duplicate event rejected: an event with this name and date already exists',
+    });
   }
   if (err.name === 'ValidationError') {
     return res.status(400).json({ error: err.message });
@@ -1030,58 +1197,80 @@ async function runEvaluationTests() {
     createdEventId = event.id;
     console.log(`[PASS] Created event "${event.name}" (id: ${event.id}, capacity: ${event.capacity})`);
 
-    // 2. Book seat 1/2 for Alice
+    // 1b. Reject duplicate event (case-insensitive name + same date)
+    const dupEventRes = await fetch(baseUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '  mern stack   workshop  ',
+        date: '2026-12-20',
+        capacity: 5,
+      }),
+    });
+    assert.strictEqual(dupEventRes.status, 409, 'Expected 409 for duplicate event');
+    console.log('[PASS] Duplicate event rejected with 409');
+
+    // 2. Reject invalid email format
+    const invalidEmailRes = await fetch(`${baseUrl}/${createdEventId}/book`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'not-a-valid-email' }),
+    });
+    assert.strictEqual(invalidEmailRes.status, 400, 'Expected 400 for invalid email format');
+    console.log('[PASS] Invalid email format rejected with 400');
+
+    // 3. Book seat 1/2 for Alice
     const book1 = await fetch(`${baseUrl}/${createdEventId}/book`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attendee: 'alice@example.com' }),
+      body: JSON.stringify({ email: 'alice@example.com' }),
     });
     assert.strictEqual(book1.status, 200, 'Expected 200 for Alice booking');
     console.log('[PASS] Booked seat 1/2 for alice@example.com');
 
-    // 3. Reject duplicate booking for Alice (case-insensitive)
+    // 4. Reject duplicate email booking for Alice (case-insensitive)
     const dupBook = await fetch(`${baseUrl}/${createdEventId}/book`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attendee: 'ALICE@example.com' }),
+      body: JSON.stringify({ email: 'ALICE@example.com' }),
     });
-    assert.strictEqual(dupBook.status, 409, 'Expected 409 for duplicate booking');
-    console.log('[PASS] Duplicate booking rejected with 409');
+    assert.strictEqual(dupBook.status, 409, 'Expected 409 for duplicate email');
+    console.log('[PASS] Duplicate email booking rejected with 409');
 
-    // 4. Book seat 2/2 for Bob -> Event is now full
+    // 5. Book seat 2/2 for Bob -> Event is now full
     const book2 = await fetch(`${baseUrl}/${createdEventId}/book`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attendee: 'bob@example.com' }),
+      body: JSON.stringify({ email: 'bob@example.com' }),
     });
     assert.strictEqual(book2.status, 200, 'Expected 200 for Bob booking');
     console.log('[PASS] Booked seat 2/2 for bob@example.com');
 
-    // 5. Reject booking for Charlie because event is full
+    // 6. Reject booking for Charlie because event is full
     const fullBook = await fetch(`${baseUrl}/${createdEventId}/book`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attendee: 'charlie@example.com' }),
+      body: JSON.stringify({ email: 'charlie@example.com' }),
     });
     assert.strictEqual(fullBook.status, 409, 'Expected 409 when event is full');
     console.log('[PASS] Full event booking rejected with 409');
 
-    // 6. Cancel Alice's booking -> Frees 1 seat
+    // 7. Cancel Alice's booking -> Frees 1 seat
     const cancelRes = await fetch(`${baseUrl}/${createdEventId}/book`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attendee: 'alice@example.com' }),
+      body: JSON.stringify({ email: 'alice@example.com' }),
     });
     assert.strictEqual(cancelRes.status, 200, 'Expected 200 on cancellation');
     const cancelData = await cancelRes.json();
     assert.strictEqual(cancelData.event.remainingSeats, 1, 'Expected 1 remaining seat');
     console.log('[PASS] Cancelled alice@example.com; 1 seat freed');
 
-    // 7. Book freed seat for Charlie
+    // 8. Book freed seat for Charlie
     const book3 = await fetch(`${baseUrl}/${createdEventId}/book`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ attendee: 'charlie@example.com' }),
+      body: JSON.stringify({ email: 'charlie@example.com' }),
     });
     assert.strictEqual(book3.status, 200, 'Expected 200 for Charlie booking');
     const finalData = await book3.json();
@@ -1115,6 +1304,7 @@ async function startServer() {
       console.log('  POST   /api/events');
       console.log('  GET    /api/events');
       console.log('  GET    /api/events/:id');
+      console.log('  DELETE /api/events/:id');
       console.log('  POST   /api/events/:id/book');
       console.log('  DELETE /api/events/:id/book');
     });

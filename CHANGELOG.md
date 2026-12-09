@@ -2,27 +2,45 @@
 
 All notable changes to the **Event Booking: Seat Limits (MERN Lab Task 5)** project are documented in this file.
 
----
-
-## [2.0.0] — Interactive React Frontend & Live JSON Inspector
+## \[3.0.0\] — Duplicate Event/Email Validation & Event Cancellation
 
 ### Added
+
+* **Duplicate Event Prevention (`POST /api/events`):**
+  * Added `normalizeEventName()` (trims and collapses repeated whitespace) and `normalizeEventDate()` (normalizes to UTC midnight `YYYY-MM-DDT00:00:00.000Z`).
+  * Added a case-insensitive compound unique index (`{ name: 1, date: 1 }`) on `eventSchema` and pre-insert duplicate lookup returning `409 Conflict` with `existingEvent`.
+  * Added handling for MongoDB duplicate key errors (`code === 11000`) in the global JSON error middleware.
+* **Email Validation & Duplicate Email Prevention (`POST /api/events/:id/book`):**
+  * Replaced generic attendee text extraction with `extractEmail()` enforcing `EMAIL_REGEX` validation (`400 Bad Request` on invalid formats) and lowercase normalization.
+  * Added schema-level array validation on `attendees` to guarantee all stored entries are unique, valid email addresses, paired with atomic `$addToSet` updates.
+* **Full Event Cancellation (`DELETE /api/events/:id`):**
+  * Added endpoint to cancel and delete an entire event by MongoDB ObjectId (`200 OK`, or `404 Not Found` if missing).
+* **Frontend UI Controls (`/ui`):**
+  * Added **Test Duplicate (409)** and **Cancel Event** action buttons to every event card.
+  * Updated the attendee booking input to `type="email"` and switched payloads to `{ email }`.
+* **Expanded Evaluation Test Suite (`bun server.js --test`):**
+  * Added assertions verifying `409 Conflict` on duplicate event creation (with extra whitespace and different casing) and `400 Bad Request` on malformed attendee email addresses.
+
+## \[2.0.0\] — Interactive React Frontend & Live JSON Inspector
+
+### Added
+
 * **React + Tailwind CSS Frontend (`/ui` and `/app`):**
   * Added a single-file React 18 dashboard served directly by Express without requiring a separate frontend build step.
   * **Create Event Form:** Supports manual input and a **Fill Sample** helper button for rapid lab demonstrations.
   * **Event Cards & Capacity Visualization:** Displays remaining seats, booked counts, dynamic progress bars, and `FULL` status badges.
-  * **Seat Booking & Cancellation Controls:** Book seats via text input or one-click quick-test pills (`alice@example.com`, `bob@example.com`, `charlie@example.com`), and cancel bookings directly from each attendee badge.
+  * **Seat Booking & Cancellation Controls:** Book seats via input or one-click quick-test pills (`alice@example.com`, `bob@example.com`, `charlie@example.com`), and cancel bookings directly from each attendee badge.
   * **Live JSON API Log:** Captures the last 8 API requests (`GET`, `POST`, `DELETE`) with color-coded HTTP status badges and formatted JSON response payloads.
 * **Root Endpoint Metadata:** Added `frontendUrl` to the `GET /` and `GET /api` JSON service summary.
 
 ### Changed
+
 * Updated the `Content-Type: application/json` middleware to serve `text/html` exclusively for `/ui` and `/app` while keeping `/` and all `/api/*` endpoints strictly JSON-only.
 
----
-
-## [1.0.0] — Initial Backend REST Web Service
+## \[1.0.0\] — Initial Backend REST Web Service
 
 ### Added
+
 * **MongoDB & Mongoose Schema (`Event`):** Defined `name`, `date`, `capacity` (integer $\ge 1$), and `attendees` with timestamps.
 * **Core REST Endpoints (Strict JSON Output):**
   * `GET /` and `GET /api` — Service health and endpoint directory.
