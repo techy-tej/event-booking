@@ -2,6 +2,21 @@
 
 All notable changes to the **Event Booking: Seat Limits (MERN Lab Task 5)** project are documented in this file.
 
+## \[3.1.0\] — UI Redesign & Logo
+
+### Added
+* **Seatly logo set (`/logo`):** mark, horizontal lockup (dark and light), favicon, and PNG exports. The wordmark is converted to outlines, so the SVGs have no font dependency.
+* **Seat map:** every event shows one seat per capacity seat; booked seats fill in. Events above 48 seats fall back to a progress bar.
+* **Ticket-style event cards** with a date stub, a perforated edge, and notches cut out of the card shape (responsive: the stub moves to the top on phones).
+* **Live API status** in the header (connecting / connected / unreachable) and summary stats (events, seats booked, seats open, full events).
+* **Toast notifications** that auto-dismiss, a collapsible **API log**, a **Copy ID** button, avatar chips for attendees, and a seat preview in the create form.
+* Accessible labels, visible keyboard focus, and `prefers-reduced-motion` support.
+
+### Changed
+* Frontend restyled with a new palette and typography (Bricolage Grotesque, Figtree, JetBrains Mono). On phones, events now appear before the API log.
+* Event dates are now formatted in UTC so they no longer show the previous day in timezones behind UTC.
+* No API, schema, or test-suite changes: every route and response is identical to `v3.0.0`.
+
 ## \[3.0.0\] — Duplicate Event/Email Validation & Event Cancellation
 
 ### Added

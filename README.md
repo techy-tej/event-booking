@@ -1,3 +1,5 @@
+<p align="center"><img src="./logo/logo-lockup.svg" alt="Seatly" height="72" /></p>
+
 # Event Booking: Seat Limits — Full-Stack MERN App (`v3.0.0`)
 
 A **MERN Stack (MongoDB, Express, React, Node.js/Bun)** web application and RESTful web service built for **Exercise 1 — Task 5: Event Booking (Seat Limits)**.
